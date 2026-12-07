@@ -16,6 +16,21 @@ yourBenchmark();
 e.stopCounters();
 e.printReport(std::cout, n); // use n as scale factor
 ```
+#### For more granular control
+```c++
+PerfEvent e(mode); //mode can be specified using PerfEvent::Mode enum
+e.startCounters();
+e.pauseCounters();
+for (...){
+  //some setup
+  e.resumeCounters();
+  yourBenchmark();
+  e.pauseCounters();
+  //some cleanup
+}
+e.stopCounters();
+e.printReport(std::cout, n);
+```
 
 This prints something like this:
 ```
