@@ -43,6 +43,13 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include <unistd.h>
 
 struct PerfEvent {
+   enum Mode{
+      STD, //intial PerfEvent measurements (include mux)
+      BASIC, //Basic info, no mux
+      CACHE,
+      L2_1,
+      L2_2
+   };
    struct event {
       struct read_format {
          uint64_t value;
@@ -70,18 +77,64 @@ struct PerfEvent {
    std::chrono::time_point<std::chrono::steady_clock> stopTime;
    std::vector<std::string> extraParamsKeys;
    std::vector<std::string> extraParamsValues;
+   double activeSeconds = 0;
+   bool paused = false;
+   std::chrono::time_point<std::chrono::steady_clock> segStart;
    bool printHeader;
 
-   PerfEvent() : printHeader(true) {
-      // additional counters can be found in linux/perf_event.h
-      registerCounter("cycle", PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES);
-      registerCounter("kcycle", PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES, true); // cycles in kernel
-      registerCounter("instr", PERF_TYPE_HARDWARE, PERF_COUNT_HW_INSTRUCTIONS);
-      registerCounter("L1-miss", PERF_TYPE_HW_CACHE, PERF_COUNT_HW_CACHE_L1D|(PERF_COUNT_HW_CACHE_OP_READ<<8)|(PERF_COUNT_HW_CACHE_RESULT_MISS<<16));
-      registerCounter("c-miss", PERF_TYPE_HARDWARE, PERF_COUNT_HW_CACHE_MISSES); // L2 misses on AMD
-      registerCounter("br-miss", PERF_TYPE_HARDWARE, PERF_COUNT_HW_BRANCH_MISSES);
-      registerCounter("task", PERF_TYPE_SOFTWARE, PERF_COUNT_SW_TASK_CLOCK);
-
+   PerfEvent(Mode mode=PerfEvent::Mode::STD) : printHeader(true) {
+      switch(mode){
+         case Mode::STD:{
+            // additional counters can be found in linux/perf_event.h
+            registerCounter("cycle", PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES);
+            registerCounter("kcycle", PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES, true); // cycles in kernel
+            registerCounter("instr", PERF_TYPE_HARDWARE, PERF_COUNT_HW_INSTRUCTIONS);
+            registerCounter("L1-miss", PERF_TYPE_HW_CACHE, PERF_COUNT_HW_CACHE_L1D|(PERF_COUNT_HW_CACHE_OP_READ<<8)|(PERF_COUNT_HW_CACHE_RESULT_MISS<<16));
+            registerCounter("c-miss", PERF_TYPE_HARDWARE, PERF_COUNT_HW_CACHE_MISSES); // L2 misses on AMD
+            registerCounter("br-miss", PERF_TYPE_HARDWARE, PERF_COUNT_HW_BRANCH_MISSES);
+            registerCounter("task", PERF_TYPE_SOFTWARE, PERF_COUNT_SW_TASK_CLOCK);
+            break;
+         }
+         case Mode::BASIC:{
+            //Since we usually have watchdog_nmi on we only have 5 HW counters available to use without multiplexing
+            registerCounter("cycle", PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES);
+            registerCounter("task", PERF_TYPE_SOFTWARE, PERF_COUNT_SW_TASK_CLOCK); // This is SW only so doesn't consume anything
+            registerCounter("instr", PERF_TYPE_HARDWARE, PERF_COUNT_HW_INSTRUCTIONS);
+            registerCounter("kcycle", PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES, true); // cycles in kernel
+            registerCounter("br-miss", PERF_TYPE_HARDWARE, PERF_COUNT_HW_BRANCH_MISSES);
+            registerCounter("c-miss", PERF_TYPE_HARDWARE, PERF_COUNT_HW_CACHE_MISSES); // L2 misses on AMD
+            break;
+         }
+         case Mode::CACHE:{
+            registerCounter("cycle", PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES);
+            registerCounter("task", PERF_TYPE_SOFTWARE, PERF_COUNT_SW_TASK_CLOCK); // This is SW only so doesn't consume anything
+            registerCounter("L1-miss", PERF_TYPE_HW_CACHE, PERF_COUNT_HW_CACHE_L1D|(PERF_COUNT_HW_CACHE_OP_READ<<8)|(PERF_COUNT_HW_CACHE_RESULT_MISS<<16));
+            registerCounter("c-miss", PERF_TYPE_HARDWARE, PERF_COUNT_HW_CACHE_MISSES); // L2 misses on AMD
+            registerCounter("dTLB-miss", PERF_TYPE_HW_CACHE, PERF_COUNT_HW_CACHE_DTLB|(PERF_COUNT_HW_CACHE_OP_READ<<8)|(PERF_COUNT_HW_CACHE_RESULT_MISS<<16));
+            registerCounter("iTLB-miss", PERF_TYPE_HW_CACHE, PERF_COUNT_HW_CACHE_ITLB|(PERF_COUNT_HW_CACHE_OP_READ<<8)|(PERF_COUNT_HW_CACHE_RESULT_MISS<<16));
+            break;
+         }
+         case Mode::L2_1:{
+            registerCounter("cycle", PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES);
+            registerCounter("task", PERF_TYPE_SOFTWARE, PERF_COUNT_SW_TASK_CLOCK); // This is SW only so doesn't consume anything
+            registerCounter("c-miss", PERF_TYPE_HARDWARE, PERF_COUNT_HW_CACHE_MISSES); // L2 misses on AMD
+            registerCounter("l2-dmd-miss",  PERF_TYPE_RAW, 0x0864);
+            registerCounter("l2-pf-hit-l2", PERF_TYPE_RAW, 0x1f70);
+            registerCounter("l2-pf-hit-l3", PERF_TYPE_RAW, 0x1f71);
+            break;
+         }
+         case Mode::L2_2:{
+            registerCounter("cycle", PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES);
+            registerCounter("task", PERF_TYPE_SOFTWARE, PERF_COUNT_SW_TASK_CLOCK); // This is SW only so doesn't consume anything
+            registerCounter("c-miss", PERF_TYPE_HARDWARE, PERF_COUNT_HW_CACHE_MISSES); // L2 misses on AMD
+            registerCounter("l2-rdblkl", PERF_TYPE_RAW, 0x8060);
+            registerCounter("l2-rdblkx", PERF_TYPE_RAW, 0x4060);
+            registerCounter("l2-hwpf",   PERF_TYPE_RAW, 0x0260);
+         }
+         // Can be added but wanted to avoid mux
+         //         registerCounter("l2-pf-miss-l3",PERF_TYPE_RAW, 0x1f72);
+      
+      }
       for (auto& event: events)
          event.fd = syscall(__NR_perf_event_open, &event.pe, 0, -1, -1, 0);
 
@@ -178,6 +231,9 @@ struct PerfEvent {
             std::cerr << "Error reading counter " << event.name << std::endl;
       }
       startTime = std::chrono::steady_clock::now();
+      segStart = startTime;
+      activeSeconds = 0;
+      paused = false;
    }
 
    ~PerfEvent() {
@@ -188,6 +244,8 @@ struct PerfEvent {
 
    void stopCounters() {
       stopTime = std::chrono::steady_clock::now();
+      if (!paused)
+         activeSeconds += std::chrono::duration<double>(stopTime - segStart).count();
       for (auto& event: events) {
          if (read(event.fd, &event.data, sizeof(PerfEvent::event::read_format)) != sizeof(PerfEvent::event::read_format))
             std::cerr << "Error reading counter " << event.name << std::endl;
@@ -196,7 +254,7 @@ struct PerfEvent {
    }
 
    double getDuration() {
-      return std::chrono::duration<double>(stopTime - startTime).count();
+      return activeSeconds;
    }
 
    double getIPC() {
@@ -293,6 +351,20 @@ struct PerfEvent {
       }
       extraParamsKeys.push_back(name);
       extraParamsValues.push_back(value);
+   }
+   void pauseCounters() {
+      auto now = std::chrono::steady_clock::now();
+      for (auto& event : events)
+         ioctl(event.fd, PERF_EVENT_IOC_DISABLE, 0);
+      activeSeconds += std::chrono::duration<double>(now - segStart).count();
+      paused = true;
+   }
+
+   void resumeCounters() {
+      for (auto& event : events)
+         ioctl(event.fd, PERF_EVENT_IOC_ENABLE, 0);
+      segStart = std::chrono::steady_clock::now();
+      paused = false;
    }
 
    void setParam(const std::string& name, const char* value) {
