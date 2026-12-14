@@ -22,6 +22,18 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
  */
+/*=============== Available modes=============
+Mode::STD: Full general-purpose CPU profile—tracks task clock, total and kernel cycles, retired instructions, branch mispredictions, L1D read misses, and L2/LLC misses (uses 6 hardware counters, which may trigger PMU multiplexing if the NMI watchdog is active).
+
+Mode::BASIC: Same core execution, branch, and L2/LLC metrics as STD minus L1-miss—capped at 5 hardware counters to avoid PMU multiplexing when the NMI watchdog is enabled.
+
+Mode::CACHE: Memory hierarchy and address translation profile—tracks L1D and L2/LLC cache misses alongside data (dTLB) and instruction (iTLB) TLB read misses.
+
+Mode::L2_1: L2 demand misses and prefetcher effectiveness (AMD PMU)—measures L2 demand data read misses (0x0864) and how often L2 prefetches hit in L2 (0x1f70) versus L3 (0x1f71).
+
+Mode::L2_2: L2 request traffic breakdown (AMD PMU)—separates incoming L2 requests into L1D load fills (RdBlkL, 0x8060), store/read-for-ownership requests (RdBlkX, 0x4060), and hardware prefetcher requests (HwPf, 0x0260).
+had to keep out //         registerCounter("l2-pf-miss-l3",PERF_TYPE_RAW, 0x1f72); commented out because of the 5 register limit 
+*/
 
 #pragma once
 
@@ -48,7 +60,8 @@ struct PerfEvent {
       BASIC, //Basic info, no mux
       CACHE,
       L2_1,
-      L2_2
+      L2_2,
+      PF
    };
    struct event {
       struct read_format {
@@ -81,8 +94,8 @@ struct PerfEvent {
    bool paused = false;
    std::chrono::time_point<std::chrono::steady_clock> segStart;
    bool printHeader;
-
-   PerfEvent(Mode mode=PerfEvent::Mode::STD) : printHeader(true) {
+   std::string label;
+   PerfEvent(Mode mode=PerfEvent::Mode::STD, std::string lbl="") : printHeader(true), label(std::move(lbl)) {
       switch(mode){
          case Mode::STD:{
             // additional counters can be found in linux/perf_event.h
@@ -117,10 +130,10 @@ struct PerfEvent {
          case Mode::L2_1:{
             registerCounter("cycle", PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES);
             registerCounter("task", PERF_TYPE_SOFTWARE, PERF_COUNT_SW_TASK_CLOCK); // This is SW only so doesn't consume anything
-            registerCounter("c-miss", PERF_TYPE_HARDWARE, PERF_COUNT_HW_CACHE_MISSES); // L2 misses on AMD
             registerCounter("l2-dmd-miss",  PERF_TYPE_RAW, 0x0864);
             registerCounter("l2-pf-hit-l2", PERF_TYPE_RAW, 0x1f70);
             registerCounter("l2-pf-hit-l3", PERF_TYPE_RAW, 0x1f71);
+            registerCounter("l2-rdblkx", PERF_TYPE_RAW, 0x4060);
             break;
          }
          case Mode::L2_2:{
@@ -131,7 +144,15 @@ struct PerfEvent {
             registerCounter("l2-rdblkx", PERF_TYPE_RAW, 0x4060);
             registerCounter("l2-hwpf",   PERF_TYPE_RAW, 0x0260);
          }
-         // Can be added but wanted to avoid mux
+         case Mode::PF:{
+            registerCounter("cycle", PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES);
+            registerCounter("task", PERF_TYPE_SOFTWARE, PERF_COUNT_SW_TASK_CLOCK); // This is SW only so doesn't consume anything
+            registerCounter("l2-pf-miss-mem", PERF_TYPE_RAW, 0x1f72); //L2 prefetch that goes to memory
+            registerCounter("l1-pf-hit-l2",  PERF_TYPE_RAW, 0xe070); // PMCx070: L1 PF hit in L2 (wasted/too-early)
+            registerCounter("l1-pf-hit-l3",  PERF_TYPE_RAW, 0xe071); // PMCx071: L1 PF miss L2, hit L3
+            registerCounter("l1-pf-miss-mem",PERF_TYPE_RAW, 0xe072); // PMCx072: L1 PF missed L2+L3 -> memory
+         }
+         // ============I completely removed this idk how useful it is
          //         registerCounter("l2-pf-miss-l3",PERF_TYPE_RAW, 0x1f72);
       
       }
@@ -313,6 +334,9 @@ struct PerfEvent {
    void printReport(std::ostream& headerOut, std::ostream& dataOut, uint64_t scale) {
       if (events.empty())
          return;
+      if (!label.empty())
+         printCounter(headerOut, dataOut, "name", label);
+
 
       // print all metrics (skip per-CPU L3 events and task)
       for (auto& event: events)
